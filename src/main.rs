@@ -1,7 +1,7 @@
 use axum::{
     Router,
     extract::connect_info::{ConnectInfo, Connected},
-    routing::get,
+    routing::{post, get},
     serve::IncomingStream,
 };
 use libc::{getsockopt, socklen_t, tcp_info};
@@ -14,6 +14,7 @@ struct MyConnectInfo {
     snd_mss: u32,
     pmtu: u32,
     options: u8,
+    remote_addr: std::net::SocketAddr,
 }
 
 fn new_tcp_info() -> tcp_info {
@@ -73,47 +74,60 @@ impl Connected<IncomingStream<'_, TcpListener>> for MyConnectInfo {
             snd_mss: info.tcpi_snd_mss,
             pmtu: info.tcpi_pmtu,
             options: info.tcpi_options,
+            remote_addr: target.remote_addr().clone(),
         }
+    }
+}
+
+fn is_ipv6(sockaddr: std::net::SocketAddr) -> bool {
+    return match sockaddr.ip() {
+        std::net::IpAddr::V4(_) => false,
+        std::net::IpAddr::V6(ipv6) => ipv6.to_ipv4_mapped().is_none()
     }
 }
 
 #[tokio::main]
 async fn main() {
     println!("Hello, world!");
-    let app = Router::new().route("/", get(handler));
+    let app = Router::new().route("/", get(handler))
+        .route("/", post(handler));
 
     async fn handler(ConnectInfo(my_connect_info): ConnectInfo<MyConnectInfo>) -> String {
         let mss = my_connect_info.snd_mss;
-        let pmtu = my_connect_info.pmtu;
+        let mut mtu_guess = mss;
+        let remote_addr = my_connect_info.remote_addr;
         let options = my_connect_info.options;
-        let timestamp_str = match options & 1 {
-            0 => "disabled",
-            1 => "enabled",
-            _ => "unknown",
+        let has_timestamps = (options & 1) != 0;
+
+        if is_ipv6(remote_addr) {
+            mtu_guess += 40;
+        } else {
+            mtu_guess += 20;
+        }
+
+        // tcp
+        mtu_guess += 20;
+        if has_timestamps {
+            // timestamp tcp options are 10 bytes, but options need to be a multiple of 32 bit (!),
+            // so will add 12 bytes overhead
+            mtu_guess += 12;
+        }
+
+        let timestamp_str = match has_timestamps {
+            true => "enabled",
+            false => "disabled",
         };
-        let type_str = match mss {
-            /* ipv4 = 1500 - 20 (ipv4) - 20 (tcp) = 1460 */
-            1460 => "ipv4 without VPN",
-            /* ipv4 = 1500 - 20 (ipv4) - 20 (tcp) - 8 (pppoe)  = 1452 */
-            1452 => "ipv4 with PPPoE-based uplink",
-            /* ipv4 = 1500 - 20 (ipv4) - 32 (tcp + timestamps 10 byte + 2 byte padding) = 1448 */
-            1448 => "ipv4 without VPN and TCP timestamps enabled",
-            /* ipv4 = 1500 - 20 (ipv4) - 32 (tcp + timestamps 10 byte + 2 byte padding) - 8 (pppoe) = 1440 */
-            1440 => {
-                "ipv4 without VPN, TCP timestamps enabled and PPPoE-based uplink or IPv6 without VPN"
-            }
-            /* ipv6 = 1500 - 40 (ipv6) - 20 (tcp) = 1440 */
-            //1440 => "ipv6 without VPN",
-            /* ipv6 = 1500 - 40 (ipv6) - 20 (tcp) - 8 (pppoe) = 1432 */
-            1432 => "ipv6 without VPN with PPPoE-based uplink",
-            /* ipv6 = 1500 - 40 (ipv4) - 32 (tcp + timestamps 10 byte + 2 byte padding) = 1428 */
-            1428 => "ipv6 without VPN and TCP timestamps enabled",
-            /* ipv6 = 1500 - 40 (ipv4) - 32 (tcp + timestamps 10 byte + 2 byte padding) - 8 (pppoe) = 1420 */
-            1420 => "ipv6 without VPN, TCP timestamps enabled and PPPoE-based uplink",
+        let afi_str = match is_ipv6(remote_addr) {
+            true => "IPv6",
+            false => "legacy IPv4",
+        };
+        let type_str = match mtu_guess {
+            1500 => "a native connection without PPPoE",
+            1492 => "a native connection with PPPoE",
             _ => "some VPN",
         };
         format!(
-            "Hello the MSS of packets sent from you is {mss}. You are probably using {type_str}. According to TCP options, timestamps are {timestamp_str}. pmtu is {pmtu}, options is {options}"
+            "Hello the MSS of packets sent from you is {mss}. Since you are connecting over {afi_str} and TCP timestamps are {timestamp_str}, your MTU likely is {mtu_guess}. Hence, you are probably using {type_str}. And btw your remote IP is {remote_addr}."
         )
     }
     let listener = tokio::net::TcpListener::bind("[::]:3000").await.unwrap();
